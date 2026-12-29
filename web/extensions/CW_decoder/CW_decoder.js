@@ -595,7 +595,7 @@ function cw_decoder_controls_setup()
       '</div>';
 
    var controls_html =
-      '<div id="id-cw-controls">' +
+      '<div id="id-cw-controls" class="id-cw-controls">' +
          '<div class="cl-cw-ctrl-hdr">' +
             '<div class="cl-cw-ctrl-title">CW Decoder</div>' +
          '</div>' +

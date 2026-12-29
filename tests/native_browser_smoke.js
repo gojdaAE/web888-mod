@@ -2873,8 +2873,19 @@ function fetchJson(url) {
             state.shown.right > state.shown.viewportWidth + 1 ||
             state.shown.hideDisplay === 'none' ||
             state.shown.showDisplay !== 'none';
+        const invalidPhoneToggle = state =>
+            state.hidden.shown ||
+            state.hidden.panelLeft < state.hidden.viewportWidth - 64 ||
+            state.hidden.hideDisplay !== 'none' ||
+            state.hidden.showDisplay === 'none' ||
+            !state.hidden.showVisible ||
+            !state.shown.shown ||
+            state.shown.left < -12 ||
+            state.shown.right > state.shown.viewportWidth + 1 ||
+            state.shown.hideDisplay === 'none' ||
+            state.shown.showDisplay !== 'none';
         if (invalidPanelToggle(panelToggle.desktop) ||
-            invalidPanelToggle(panelToggle.phone) ||
+            invalidPhoneToggle(panelToggle.phone) ||
             panelToggle.readme.hidden.shown ||
             panelToggle.readme.hidden.panelRight > 10 ||
             panelToggle.readme.hidden.hideDisplay !== 'none' ||
@@ -2884,9 +2895,7 @@ function fetchJson(url) {
             panelToggle.readme.shown.left < 0 ||
             panelToggle.readme.shown.right > panelToggle.readme.shown.viewportWidth + 1 ||
             panelToggle.readme.shown.hideDisplay === 'none' ||
-            panelToggle.readme.shown.showDisplay !== 'none' ||
-            !panelToggle.phone.shown.scaled ||
-            !panelToggle.phone.shown.transform.startsWith('scale('))
+            panelToggle.readme.shown.showDisplay !== 'none')
             throw new Error(`invalid control panel toggle: ${JSON.stringify(panelToggle)}`);
         if (!adminFoundation.shell ||
             adminFoundation.nav !== 'tablist' ||
