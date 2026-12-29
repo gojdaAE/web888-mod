@@ -16,7 +16,7 @@
 #
 set -e
 
-alpine_release=${alpine_release:-3.21}
+alpine_release=${alpine_release:-3.20}
 alpine_url=${alpine_url:-https://dl-cdn.alpinelinux.org/alpine/v$alpine_release}
 apk_tools=${apk_tools:-apk-tools-static-2.14.15-r0.apk}
 

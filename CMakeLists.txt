@@ -420,6 +420,8 @@ if(EMULATOR)
     set(UNWIND_LINK gcc_s ${UNWIND_LIBRARIES})
 endif()
 
+target_link_options(websdr.bin PRIVATE -Wl,--as-needed)
+
 target_link_libraries(websdr.bin PRIVATE
     libfftw3f.a libfftw3f_threads.a
     ${ZLIB_LIBRARIES}
@@ -432,7 +434,9 @@ target_link_libraries(websdr.bin PRIVATE
 )
 
 if(EMULATOR)
-    target_link_libraries(websdr.bin PRIVATE ${CRYPT_LIBRARY})
+    target_link_options(websdr.bin PRIVATE -Wl,--as-needed)
+
+target_link_libraries(websdr.bin PRIVATE ${CRYPT_LIBRARY})
 endif()
 
 if(NATIVE_HARNESS)
