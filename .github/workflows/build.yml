@@ -1,5 +1,8 @@
 name: Server Build
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
 
 # The image is pinned, not -latest: the Playwright release in package.json only
 # knows how to download and install browsers for the distributions it lists
@@ -102,9 +105,11 @@ jobs:
 
       # the unit tests built here are ARM programs, so they run through qemu-user;
       # the browser-harness tests need an x86 server and are covered by the job above
-      - name: Run the ARM unit tests
+      - name: Run the ARM unit tests & dynamic link check
         run: |
           sudo apt-get install -y qemu-user-static
+          QEMU_LD_PREFIX="$ALPINE_ROOT" /usr/bin/qemu-arm-static "$ALPINE_ROOT/lib/ld-musl-armhf.so.1" --list build-arm/websdr.bin
+          QEMU_LD_PREFIX="$ALPINE_ROOT" /usr/bin/qemu-arm-static "$ALPINE_ROOT/lib/ld-musl-armhf.so.1" --list build-arm/websdr.bin | (! grep -i 'Error loading')
           QEMU_LD_PREFIX="$ALPINE_ROOT" ctest --test-dir build-arm -E "native_" --output-on-failure
 
       - name: Upload the target binary
