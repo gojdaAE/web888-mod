@@ -33,8 +33,11 @@ public:
     int FirPos() const { return m_InBufInPos - CONV_FIR_SIZE + 1; }
 
 private:
+    void InitCICCoeffs();
     int m_instance;
     bool m_do_CIC_comp;
+    int m_cic_osr;
+    int m_cic_rate;
 
     TYPEREAL m_FLoCut;
     TYPEREAL m_FHiCut;

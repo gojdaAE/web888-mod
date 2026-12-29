@@ -36,6 +36,7 @@ clk_t clk;
 cfg_t cfg_cfg, cfg_adm;
 double adc_clock_hz;
 int fpga_rx_decim;
+int rx_osr = 1;
 
 void lprintf(const char* fmt, ...) {
     va_list ap;

@@ -61,7 +61,7 @@ Boston, MA  02110-1301, USA.
 kiwi_t kiwi;
 
 int version_maj, version_min;
-int rx_chans, wf_chans, nrx_samps, snd_rate, rx_decim, fpga_rx_decim;
+int rx_chans, wf_chans, nrx_samps, snd_rate, rx_decim, fpga_rx_decim, rx_osr = 1;
 
 int ev_dump = 0, tone, down, gps_chans = GPS_MAX_CHANS, rx_num, wf_num,
     navg = 1, meas, monitors_max, bg,
@@ -290,8 +290,23 @@ int main(int argc, char* argv[]) {
     snd_rate = (int) audio_rate_hz[kiwi.snd_rate];
     fpga_rx_decim = (int) audio_rate_decim(adc_hz, kiwi.snd_rate);
     rx_decim = fpga_rx_decim * 256;
-    lprintf("firmware: rx_decim=%d fpga_decim=%d sndrate=%dkHz real_rate=%.3f\n",
-        rx_decim, fpga_rx_decim, snd_rate / 1000, (double) adc_hz / rx_decim);
+#ifdef NATIVE_HARNESS
+    rx_osr = 1;
+#else
+    // Software RX_CICF oversampling: run FPGA CIC at 4x (48 kHz) or 2x (24/48 kHz)
+    // while keeping fpga_rx_decim >= 10 (stock 48 kHz HF limit) and decimate with
+    // linear-phase anti-aliasing FIR in rx/data_pump.cpp.
+    if ((fpga_rx_decim % 4 == 0) && (fpga_rx_decim / 4 >= 10)) {
+        rx_osr = 4;
+    } else if ((fpga_rx_decim % 2 == 0) && (fpga_rx_decim / 2 >= 10)) {
+        rx_osr = 2;
+    } else {
+        rx_osr = 1;
+    }
+    fpga_rx_decim /= rx_osr;
+#endif
+    lprintf("firmware: rx_decim=%d fpga_decim=%d rx_osr=%d sndrate=%dkHz real_rate=%.3f\n",
+        rx_decim, fpga_rx_decim, rx_osr, snd_rate / 1000, (double) adc_hz / rx_decim);
 
     bool no_wf = cfg_bool("no_wf", &err, CFG_OPTIONAL);
     if (err) no_wf = false;
@@ -303,7 +318,8 @@ int main(int argc, char* argv[]) {
     assert(wf_chans <= MAX_WF_CHANS);
 
     nrx_samps = NRX_SAMPS_CHANS(rx_chans);
-    lprintf("firmware: RX rx_decim=%d USE_RX_CICF=%d\n", rx_decim, 0);
+    assert((nrx_samps % rx_osr) == 0);
+    lprintf("firmware: RX rx_decim=%d USE_RX_CICF=%d\n", rx_decim, rx_osr > 1 ? 1 : 0);
     lprintf("firmware: RX srate=%.3f(%d) samps=%d\n",
             ext_update_get_sample_rateHz(ADC_CLK_TYP), snd_rate, nrx_samps);
 

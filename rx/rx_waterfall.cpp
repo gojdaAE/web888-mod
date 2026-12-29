@@ -845,7 +845,7 @@ void c2s_waterfall(void* param) {
 
 static void cleanup_wf(void* arg) {
     int wf_chan = *(int*)arg;
-    if (kiwi.wf_share && wf_chan > 0) {
+    if (kiwi.wf_share && wf_chan >= 0) {
         fpga_free_wf(wf_chan, -1);
     }
 }
@@ -870,28 +870,12 @@ static void sample_wf(int rx_chan) {
     assert(wf_fps[wf->speed] != 0);
     int desired = 1000 / wf_fps[wf->speed];
 
-    // desired frame rate greater than what full sampling can deliver, so start overlapped sampling
+    // Zynq kernel driver WF_START only supports single-shot snapshot capture
+    // (cont=true is not wired in zynq/peri.cpp), so overlapped_sampling causes
+    // stale/partial frames and disables CIC compensation in exclusive WF mode.
     if (wf->check_overlapped_sampling && !kiwi.wf_share) {
         wf->check_overlapped_sampling = false;
-
-        if (wf->samp_wait_us / 1000 >= desired / 2) {
-            wf->overlapped_sampling = true;
-
-#ifdef WF_INFO
-            if (!bg) printf("---- WF%d OLAP z%d samp_wait %d >= %d(2x) desired %d\n",
-                            rx_chan, wf->zoom, wf->samp_wait_us, 2 * desired, desired);
-#endif
-
-            fpga_reset_wf(rx_chan, true);
-        }
-        else {
-            wf->overlapped_sampling = false;
-
-#ifdef WF_INFO
-            if (!bg) printf("---- WF%d NON-OLAP z%d samp_wait %d < %d(2x) desired %d\n",
-                            rx_chan, wf->zoom, wf->samp_wait_us, 2 * desired, desired);
-#endif
-        }
+        wf->overlapped_sampling = false;
     }
 
     float* window = WF_SHMEM->window_function[wf->window_func];

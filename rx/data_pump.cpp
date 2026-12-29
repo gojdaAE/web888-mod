@@ -56,6 +56,71 @@ static u2_t snd_seq;
 
 s4_t snd_data[MAX_RX_CHANS * 2 * MAX_NRX_SAMPS];
 
+// Software RX_CICF 2-stage linear-phase FIR anti-aliasing decimator (48k->24k->12k or 24k->12k)
+#define CICF_STG1_TAPS 31
+#define CICF_STG1_HIST (CICF_STG1_TAPS - 1)
+#define CICF_STG1_MID  (CICF_STG1_TAPS / 2)
+#define CICF_STG1_HALF 8
+#define CICF_STG2_TAPS 127
+#define CICF_STG2_HIST (CICF_STG2_TAPS - 1)
+#define CICF_STG2_MID  (CICF_STG2_TAPS / 2)
+
+static float cicf_h1_center;
+static float cicf_h1_half[CICF_STG1_HALF];
+static float cicf_h2[CICF_STG2_TAPS];
+
+static float cicf_s1_re[MAX_RX_CHANS][CICF_STG1_HIST + MAX_NRX_SAMPS];
+static float cicf_s1_im[MAX_RX_CHANS][CICF_STG1_HIST + MAX_NRX_SAMPS];
+static float cicf_s2_re[MAX_RX_CHANS][CICF_STG2_HIST + MAX_NRX_SAMPS];
+static float cicf_s2_im[MAX_RX_CHANS][CICF_STG2_HIST + MAX_NRX_SAMPS];
+static bool cicf_ch_active[MAX_RX_CHANS];
+
+static void rx_cicf_init() {
+    const double pi = 3.14159265358979323846;
+
+    // Stage 1: 31-tap Blackman-Nuttall half-band FIR (fc = 0.25, 8 symmetric MACs)
+    double t1[CICF_STG1_TAPS];
+    double sum1 = 0.0;
+    for (int i = 0; i < CICF_STG1_TAPS; i++) {
+        double x = (double)i - (double)CICF_STG1_MID;
+        double sinc = (i == CICF_STG1_MID) ? 0.5 : sin(0.5 * pi * x) / (pi * x);
+        double u = 2.0 * pi * (double)i / (double)(CICF_STG1_TAPS - 1);
+        double w = 0.3635819 - 0.4891775 * cos(u) + 0.1365995 * cos(2.0 * u) - 0.0106411 * cos(3.0 * u);
+        t1[i] = sinc * w;
+        sum1 += t1[i];
+    }
+    for (int i = 0; i < CICF_STG1_TAPS; i++) t1[i] /= sum1;
+    cicf_h1_center = (float)t1[CICF_STG1_MID];
+    for (int m = 0; m < CICF_STG1_HALF; m++) {
+        cicf_h1_half[m] = (float)t1[CICF_STG1_MID - (2 * m + 1)];
+    }
+
+    // Stage 2: 127-tap Blackman-Nuttall anti-alias LPF (fc = 0.242 -> 5.808 kHz @ 24 kHz,
+    // >90 dB rejection @ 6.5 kHz, >115 dB @ 7+ kHz)
+    double t2[CICF_STG2_TAPS];
+    double sum2 = 0.0;
+    const double fc2 = 0.242;
+    for (int i = 0; i < CICF_STG2_TAPS; i++) {
+        double x = (double)i - (double)CICF_STG2_MID;
+        double sinc = (i == CICF_STG2_MID) ? (2.0 * fc2) : sin(2.0 * pi * fc2 * x) / (pi * x);
+        double u = 2.0 * pi * (double)i / (double)(CICF_STG2_TAPS - 1);
+        double w = 0.3635819 - 0.4891775 * cos(u) + 0.1365995 * cos(2.0 * u) - 0.0106411 * cos(3.0 * u);
+        t2[i] = sinc * w;
+        sum2 += t2[i];
+    }
+    for (int i = 0; i < CICF_STG2_TAPS; i++) {
+        cicf_h2[i] = (float)(t2[i] / sum2);
+    }
+
+    memset(cicf_s1_re, 0, sizeof(cicf_s1_re));
+    memset(cicf_s1_im, 0, sizeof(cicf_s1_im));
+    memset(cicf_s2_re, 0, sizeof(cicf_s2_re));
+    memset(cicf_s2_im, 0, sizeof(cicf_s2_im));
+    memset(cicf_ch_active, 0, sizeof(cicf_ch_active));
+    lprintf("data_pump: software RX_CICF ready (rx_osr=%d, stg1=%d-tap HB, stg2=%d-tap LPF)\n",
+            rx_osr, CICF_STG1_TAPS, CICF_STG2_TAPS);
+}
+
 // The sample clock state the last poll reported, so a change is logged once
 // instead of twenty times a second. init/sample_clock.cpp owns the model and
 // reads the FPGA counters it is built from.
@@ -89,30 +154,139 @@ static void snd_service() {
             i_samps[ch] = rx->in_samps[rx->wr_pos];
         }
 
-        fpga_read_rx(snd_data, sizeof(s4_t) * 2 * rx_chans * nrx_samps);
+        u64_t block_tick = 0;
 
-        // Place the block just read on the sample clock. Zero says it cannot be
-        // placed, and the receiver says so in the IQ header instead of inventing
-        // a second for it.
-        u64_t block_tick = sample_clock_block_tick(nrx_samps);
+        if (rx_osr == 1) {
+            fpga_read_rx(snd_data, sizeof(s4_t) * 2 * rx_chans * nrx_samps);
 
-        sample_clock_log_state();
+            // Place the block just read on the sample clock. Zero says it cannot be
+            // placed, and the receiver says so in the IQ header instead of inventing
+            // a second for it.
+            block_tick = sample_clock_block_tick(nrx_samps);
+            sample_clock_log_state();
 
-        for (int i = 0; i < nrx_samps; i++) {
-            s4_t* data = &snd_data[i * 2 * rx_chans];
-            for (int ch = 0; ch < rx_chans; ch++) {
-                s4_t i, q;
-                i = data[ch * 2];
-                q = data[ch * 2 + 1];
+            for (int n = 0; n < nrx_samps; n++) {
+                s4_t* data = &snd_data[n * 2 * rx_chans];
+                for (int ch = 0; ch < rx_chans; ch++) {
+                    s4_t iv = data[ch * 2];
+                    s4_t qv = data[ch * 2 + 1];
 
-                // NB: I/Q reversed to get correct sideband polarity; fixme: why?
-                // [probably because mixer NCO polarity is wrong, i.e. cos/sin should really be cos/-sin]
-                i_samps[ch]->re = i * rescale + DC_offset_I;
-                i_samps[ch]->im = q * rescale + DC_offset_Q;
-                i_samps[ch]++;
+                    // NB: I/Q reversed to get correct sideband polarity; fixme: why?
+                    // [probably because mixer NCO polarity is wrong, i.e. cos/sin should really be cos/-sin]
+                    i_samps[ch]->re = iv * rescale + DC_offset_I;
+                    i_samps[ch]->im = qv * rescale + DC_offset_Q;
+                    i_samps[ch]++;
+                }
+
+                NextTaskFast("RX Read");
+            }
+        } else {
+            const int stride = 2 * rx_chans;
+            bool stamped_ok = true;
+
+            for (int pass = 0; pass < rx_osr; pass++) {
+                fpga_read_rx(snd_data, sizeof(s4_t) * stride * nrx_samps);
+
+                u64_t pass_tick = sample_clock_block_tick(nrx_samps);
+                if (pass == 0) {
+                    block_tick = pass_tick;
+                }
+                if (pass_tick == 0) {
+                    stamped_ok = false;
+                }
+
+                for (int ch = 0; ch < rx_chans; ch++) {
+                    if (!rx_channels[ch].data_enabled) {
+                        cicf_ch_active[ch] = false;
+                        continue;
+                    }
+                    if (!cicf_ch_active[ch]) {
+                        memset(cicf_s1_re[ch], 0, CICF_STG1_HIST * sizeof(float));
+                        memset(cicf_s1_im[ch], 0, CICF_STG1_HIST * sizeof(float));
+                        memset(cicf_s2_re[ch], 0, CICF_STG2_HIST * sizeof(float));
+                        memset(cicf_s2_im[ch], 0, CICF_STG2_HIST * sizeof(float));
+                        cicf_ch_active[ch] = true;
+                    }
+
+                    int n_s2_in;
+                    if (rx_osr == 4) {
+                        float* s1r = cicf_s1_re[ch];
+                        float* s1i = cicf_s1_im[ch];
+                        for (int n = 0; n < nrx_samps; n++) {
+                            const s4_t* p = &snd_data[n * stride + ch * 2];
+                            s1r[CICF_STG1_HIST + n] = p[0] * rescale;
+                            s1i[CICF_STG1_HIST + n] = p[1] * rescale;
+                        }
+                        n_s2_in = nrx_samps / 2;
+                        float* s2r = cicf_s2_re[ch] + CICF_STG2_HIST;
+                        float* s2i = cicf_s2_im[ch] + CICF_STG2_HIST;
+                        for (int k = 0; k < n_s2_in; k++) {
+                            const int c = 2 * k + CICF_STG1_MID;
+                            float ar = cicf_h1_center * s1r[c];
+                            float ai = cicf_h1_center * s1i[c];
+                            for (int m = 0; m < CICF_STG1_HALF; m++) {
+                                const int d = 2 * m + 1;
+                                const float w = cicf_h1_half[m];
+                                ar += w * (s1r[c - d] + s1r[c + d]);
+                                ai += w * (s1i[c - d] + s1i[c + d]);
+                            }
+                            s2r[k] = ar;
+                            s2i[k] = ai;
+                        }
+                        memmove(s1r, s1r + nrx_samps, CICF_STG1_HIST * sizeof(float));
+                        memmove(s1i, s1i + nrx_samps, CICF_STG1_HIST * sizeof(float));
+                    } else {
+                        // rx_osr == 2
+                        float* s2r = cicf_s2_re[ch] + CICF_STG2_HIST;
+                        float* s2i = cicf_s2_im[ch] + CICF_STG2_HIST;
+                        for (int n = 0; n < nrx_samps; n++) {
+                            const s4_t* p = &snd_data[n * stride + ch * 2];
+                            s2r[n] = p[0] * rescale;
+                            s2i[n] = p[1] * rescale;
+                        }
+                        n_s2_in = nrx_samps;
+                    }
+
+                    // Stage 2: 2x decimation with 127-tap symmetric LPF
+                    float* s2r = cicf_s2_re[ch];
+                    float* s2i = cicf_s2_im[ch];
+                    const int n_s2_out = n_s2_in / 2;
+                    TYPECPX* out = i_samps[ch];
+                    for (int k = 0; k < n_s2_out; k++) {
+                        const int c = 2 * k + CICF_STG2_MID;
+                        float ar = cicf_h2[CICF_STG2_MID] * s2r[c];
+                        float ai = cicf_h2[CICF_STG2_MID] * s2i[c];
+                        for (int d = 1; d <= CICF_STG2_MID; d++) {
+                            const float w = cicf_h2[CICF_STG2_MID - d];
+                            ar += w * (s2r[c - d] + s2r[c + d]);
+                            ai += w * (s2i[c - d] + s2i[c + d]);
+                        }
+                        out[k].re = ar + DC_offset_I;
+                        out[k].im = ai + DC_offset_Q;
+                    }
+                    i_samps[ch] += n_s2_out;
+                    memmove(s2r, s2r + n_s2_in, CICF_STG2_HIST * sizeof(float));
+                    memmove(s2i, s2i + n_s2_in, CICF_STG2_HIST * sizeof(float));
+                }
+
+                NextTaskFast("RX Read");
             }
 
-            NextTaskFast("RX Read");
+            sample_clock_log_state();
+
+            // Subtract exact linear-phase FIR group delay in ADC clock ticks so
+            // TDoA IQ timestamps align with the FPGA PPS sample clock grid.
+            const u64_t fpga_frame_decim = (u64_t)(rx_decim / rx_osr);
+            const u64_t cicf_delay_frames = (rx_osr == 4)
+                ? (u64_t)(CICF_STG1_MID + 2 * CICF_STG2_MID)
+                : (u64_t)CICF_STG2_MID;
+            const u64_t cicf_delay_ticks = cicf_delay_frames * fpga_frame_decim;
+
+            if (!stamped_ok || block_tick <= cicf_delay_ticks) {
+                block_tick = 0;
+            } else {
+                block_tick -= cicf_delay_ticks;
+            }
         }
 
         // move wr_pos to inform reader to consume
@@ -244,11 +418,12 @@ void data_pump_start_stop() {
 
 void data_pump_init() {
     // printf("data pump: rescale=%.6g\n", rescale);
+    rx_cicf_init();
     fpga_start_rx();
 
-    // A frame is one sample per channel, i.e. 2 * rx_chans DMA words, and the
-    // channels are decimated by rx_decim ADC clocks between frames.
-    sample_clock_setup(rx_decim, 2 * rx_chans, fpga_rx_lag_limit());
+    // A frame is one FPGA sample per channel, i.e. 2 * rx_chans DMA words, and
+    // the FPGA decimates by rx_decim / rx_osr ADC clocks between frames.
+    sample_clock_setup(rx_decim / rx_osr, 2 * rx_chans, fpga_rx_lag_limit());
     sample_clock_reported = sample_clock_state();
     sample_clock_pps_reported = sample_clock_pps_state();
 
