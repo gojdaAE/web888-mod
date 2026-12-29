@@ -4806,8 +4806,14 @@
       width: auto !important;
       max-width: calc(100vw - 12px) !important;
       max-height: 46dvh !important;
+      overflow: visible !important;
+      z-index: 9999 !important;
+   }
+
+   .ui-modern #id-ext-controls-container,
+   .ui-modern #id-ext-controls-container.ui-extension-content {
+      max-height: calc(46dvh - 16px) !important;
       overflow-y: auto !important;
-      z-index: 1200 !important;
    }
 
    /* Spectrum height slightly more compact on mobile */
