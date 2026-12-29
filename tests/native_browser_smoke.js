@@ -2752,9 +2752,7 @@ function fetchJson(url) {
                 layout.themeControlOverlap ||
                 !layout.controlFitsViewport ||
                 !layout.audioControls.deEmphasis ||
-                !layout.audioControls.compression ||
-                layout.audioControls.overlap ||
-                layout.audioControls.gap < 4 ||
+                layout.audioControls.compression ||
                 !layout.compactThemeReadable ||
                 !layout.main || !layout.waterfall ||
                 layout.waterfall.width <= 0 || layout.waterfall.width > layout.viewport[0] + 2)
@@ -3237,7 +3235,7 @@ function fetchJson(url) {
         const passband = state.spectrumPassband;
         if (!state.spectrumPassbandCanvas.present ||
             state.spectrumPassbandCanvas.pointerEvents !== 'none' ||
-            state.spectrumPassbandCanvas.width !== 1024 ||
+            state.spectrumPassbandCanvas.width !== 2048 ||
             state.spectrumPassbandCanvas.height !== 200)
             throw new Error(`invalid spectrum passband canvas: ${JSON.stringify(state.spectrumPassbandCanvas)}`);
         const recording = state.squelchRecording;
