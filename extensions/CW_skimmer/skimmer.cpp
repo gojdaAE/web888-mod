@@ -171,7 +171,25 @@ bool CW_skimmer_msgs(char* msg, int rx_chan) {
             e->skimmer = new CwSkimmer(snd_rate);
         e->skimmer->reset();
         e->skimmer->SetCallback([e](int freq, char ch, int wpm) {
-            ext_send_msg_encoded(e->chan, DEBUG_MSG, "EXT", "cw_chars", "%c%d,%d", ch, freq, wpm);
+            static const struct { char ch; const char* pat; } lut[] = {
+                {'A', ".-"}, {'B', "-..."}, {'C', "-.-."}, {'D', "-.."}, {'E', "."},
+                {'F', "..-."}, {'G', "--."}, {'H', "...."}, {'I', ".."}, {'J', ".---"},
+                {'K', "-.-"}, {'L', ".-.."}, {'M', "--"}, {'N', "-."}, {'O', "---"},
+                {'P', ".--."}, {'Q', "--.-"}, {'R', ".-."}, {'S', "..."}, {'T', "-"},
+                {'U', "..-"}, {'V', "...-"}, {'W', ".--"}, {'X', "-..-"}, {'Y', "-.--"},
+                {'Z', "--.."}, {'0', "-----"}, {'1', ".----"}, {'2', "..---"}, {'3', "...--"},
+                {'4', "....-"}, {'5', "....."}, {'6', "-...."}, {'7', "--..."}, {'8', "---.."},
+                {'9', "----."}, {'/', "-..-."}, {'?', "..--.."}, {' ', " "},
+                {'\x81', "---."}, {'\x82', "----"}, {'\x83', "..-.."},
+                {'\x84', "..--"}, {'\x85', ".-.-"}
+            };
+            const char* tok = NULL;
+            for (size_t i = 0; i < sizeof(lut) / sizeof(lut[0]); i++) {
+                if (lut[i].ch == ch) { tok = lut[i].pat; break; }
+            }
+            if (tok) {
+                ext_send_msg(e->chan, DEBUG_MSG, "EXT cw_tok=%d,%d,%s", freq, wpm, tok);
+            }
         });
 
         ext_send_msg(rx_chan, DEBUG_MSG, "EXT ready");

@@ -52,6 +52,7 @@ Boston, MA  02110-1301, USA.
 #include <math.h>
 #include <stdlib.h>
 #include <fftw3.h>
+#include <mutex>
 
 //#define WF_INFO
 //#define TR_WF_CMDS
@@ -69,12 +70,92 @@ Boston, MA  02110-1301, USA.
 #define WF_NSPEEDS 5
 static const int wf_fps[] = { WF_SPEED_OFF, WF_SPEED_1FPS, WF_SPEED_SLOW, WF_SPEED_MED, WF_SPEED_FAST };
 
-#define MAX_ZOOM (kiwi.wf_share ? 11 : 14)
+// Allow full z0..z14 even with wf_share: high zooms (z11..z14) are served from the user's
+// dedicated audio-DDC IQ ring buffer without contending for the 4 hardware FPGA WF channels.
+#define MAX_ZOOM 14
 
 static const char* interp_s[] = { "max", "min", "last", "drop", "cma" };
 
 static wf_shmem_t wf_shmem;
 wf_shmem_t* wf_shmem_p = &wf_shmem;
+
+// Shared per-(zoom, offset, window, cic) spectrum cache so multiple users viewing the same
+// span (e.g. z0 full-HF overview or popular amateur bands) share a single FPGA capture + FFT.
+#define WF_CACHE_SLOTS 16
+struct wf_cache_entry_t {
+    bool valid;
+    int zoom;
+    u64_t i_offset;
+    u4_t decim;
+    int window_func;
+    bool cic_comp;
+    bool spectral_inversion;
+    int fft_used_limit;
+    u4_t stamp_ms;
+    float pwr[MAX_FFT_USED];
+};
+static wf_cache_entry_t wf_cache[WF_CACHE_SLOTS];
+static std::mutex wf_cache_mtx;
+static u4_t wf_cache_next_evict = 0;
+
+static bool wf_cache_lookup(const wf_inst_t* wf, bool spectral_inversion, float* dst_pwr, int limit) {
+    if (limit <= 0 || limit > MAX_FFT_USED) return false;
+    const u4_t now = timer_ms();
+    const u4_t ttl_ms = (wf->zoom <= 6) ? 38U : 65U;
+    std::lock_guard<std::mutex> lk(wf_cache_mtx);
+    for (int s = 0; s < WF_CACHE_SLOTS; s++) {
+        const wf_cache_entry_t& e = wf_cache[s];
+        if (!e.valid) continue;
+        if (e.zoom == wf->zoom &&
+            e.i_offset == wf->i_offset &&
+            e.decim == wf->decim &&
+            e.window_func == wf->window_func &&
+            e.cic_comp == wf->cic_comp &&
+            e.spectral_inversion == spectral_inversion &&
+            e.fft_used_limit >= limit &&
+            (u4_t)(now - e.stamp_ms) <= ttl_ms) {
+            memcpy(dst_pwr, e.pwr, (size_t)limit * sizeof(float));
+            return true;
+        }
+    }
+    return false;
+}
+
+static void wf_cache_store(const wf_inst_t* wf, bool spectral_inversion, const float* src_pwr, int limit) {
+    if (limit <= 0 || limit > MAX_FFT_USED) return;
+    const u4_t now = timer_ms();
+    std::lock_guard<std::mutex> lk(wf_cache_mtx);
+    int slot = -1;
+    for (int s = 0; s < WF_CACHE_SLOTS; s++) {
+        wf_cache_entry_t& e = wf_cache[s];
+        if (e.valid &&
+            e.zoom == wf->zoom &&
+            e.i_offset == wf->i_offset &&
+            e.decim == wf->decim &&
+            e.window_func == wf->window_func &&
+            e.cic_comp == wf->cic_comp &&
+            e.spectral_inversion == spectral_inversion) {
+            slot = s;
+            break;
+        }
+        if (!e.valid && slot < 0) slot = s;
+    }
+    if (slot < 0) {
+        slot = (int)(wf_cache_next_evict % WF_CACHE_SLOTS);
+        wf_cache_next_evict++;
+    }
+    wf_cache_entry_t& dst = wf_cache[slot];
+    dst.valid = true;
+    dst.zoom = wf->zoom;
+    dst.i_offset = wf->i_offset;
+    dst.decim = wf->decim;
+    dst.window_func = wf->window_func;
+    dst.cic_comp = wf->cic_comp;
+    dst.spectral_inversion = spectral_inversion;
+    dst.fft_used_limit = limit;
+    dst.stamp_ms = now;
+    memcpy(dst.pwr, src_pwr, (size_t)limit * sizeof(float));
+}
 
 // FIXME: doesn't work yet because currently no way to use SPI from LINUX_CHILD_PROCESS()
 //#define WF_IPC_SAMPLE_WF
@@ -105,7 +186,8 @@ static str_hashes_t wf_cmd_hashes[] = {
 };
 
 static void sample_wf(int rx_chan);
-static void compute_frame(int rx_chan);
+static void compute_frame(int rx_chan, const float* cached_pwr);
+static bool try_sample_wf_from_audio_iq(int rx_chan);
 
 static str_hash_t wf_cmd_hash;
 
@@ -119,6 +201,11 @@ void c2s_waterfall_init() {
     // and cause the data pump to overrun
     fft_t* fft = &WF_SHMEM->fft_inst[0];
     WF_SHMEM->hw_dft_plan = fftwf_plan_dft_1d(WF_C_NSAMPS, fft->hw_c_samps, fft->hw_fft, FFTW_FORWARD, FFTW_MEASURE);
+    WF_SHMEM->aud_wf_plan = fftwf_plan_dft_1d(WF_AUD_NFFT, fft->hw_c_samps, fft->hw_fft, FFTW_FORWARD, FFTW_ESTIMATE);
+    for (i = 0; i < WF_AUD_NFFT; i++) {
+        const float u = (K_2PI * (float)i) / (float)(WF_AUD_NFFT - 1);
+        WF_SHMEM->aud_window[i] = 0.35875f - 0.48829f * cosf(u) + 0.14128f * cosf(2.0f * u) - 0.01168f * cosf(3.0f * u);
+    }
 
     const float adc_scale_decim = powf(2, -16); // gives +/- 0.5 float samples
 // const float adc_scale_decim = powf(2, -15);		// gives +/- 1.0 float samples
@@ -206,8 +293,8 @@ void c2s_waterfall_setup(void* param) {
 
     // If not wanting a wf (!conn->isWF_conn) send wf_chans=0 to force audio FFT to be used.
     // But need to send actual value via wf_chans_real for use elsewhere.
-    send_msg(conn, SM_WF_DEBUG, "MSG wf_fft_size=1024 wf_fps=%d wf_fps_max=%d zoom_max=%d rx_chans=%d wf_chans=%d wf_chans_real=%d wf_cal=%d wf_setup",
-             WF_SPEED_FAST, WF_SPEED_MAX, MAX_ZOOM, rx_chans, conn->isWF_conn ? wf_chans : 0, wf_chans, waterfall_cal);
+    send_msg(conn, SM_WF_DEBUG, "MSG wf_fft_size=%d wf_fps=%d wf_fps_max=%d zoom_max=%d rx_chans=%d wf_chans=%d wf_chans_real=%d wf_cal=%d wf_setup",
+             WF_WIDTH, WF_SPEED_FAST, WF_SPEED_MAX, MAX_ZOOM, rx_chans, conn->isWF_conn ? wf_chans : 0, wf_chans, waterfall_cal);
 
     dx_last_community_download();
 }
@@ -228,10 +315,11 @@ void c2s_waterfall(void* param) {
     // used only by the disabled CMD_SET_BAND/CMD_SET_SCALE handlers below
     int wband = -1, _wband, scale = 1, _scale;
 #endif
-    float start = -1, _start, cf, aper_param;
+    double start = -1.0, _start = 0.0, cf = 0.0;
+    float aper_param;
     float samp_wait_us;
-    float off_freq, off_freq_inv;
-    float HZperStart = ui_srate / (WF_WIDTH << MAX_ZOOM);
+    double off_freq, off_freq_inv;
+    double HZperStart = (double)ui_srate / (double)(WF_WIDTH << MAX_ZOOM);
     u64_t i_offset;
 #ifdef TR_WF_CMDS
     int tr_cmds = 0;
@@ -247,6 +335,8 @@ void c2s_waterfall(void* param) {
     wf->conn = conn;
     wf->rx_chan = rx_chan;
     wf->compression = true;
+    wf->interp = WF_DROP;
+    wf->cic_comp = true;
     wf->isWF = (rx_chan < wf_chans && conn->isWF_conn);
     wf->isFFT = !wf->isWF;
     wf->mark = timer_ms();
@@ -340,19 +430,19 @@ void c2s_waterfall(void* param) {
                 bool zoom_start_chg = false;
                 if (kiwi_str_begins_with(cmd, "SET zoom=")) {
                     did_cmd = true;
-                    if (sscanf(cmd, "SET zoom=%d start=%f", &_zoom, &_start) == 2) {
+                    if (sscanf(cmd, "SET zoom=%d start=%lf", &_zoom, &_start) == 2) {
                         // cprintf(conn, "WF: zoom=%d/%d start=%.3f(%.1f)\n", _zoom, zoom, _start, _start * HZperStart / kHz);
                         _zoom = CLAMP(_zoom, WF_ZOOM_MIN, MAX_ZOOM);
-                        float halfSpan_Hz = (ui_srate / (1 << _zoom)) / 2;
+                        double halfSpan_Hz = ((double)ui_srate / (double)(1 << _zoom)) / 2.0;
                         cf = (_start * HZperStart) + halfSpan_Hz;
 #ifdef OPTION_HONEY_POT
                         cprintf(conn, "HONEY_POT W/F cf=%.3f\n", cf / kHz);
 #endif
                         zoom_start_chg = true;
                     }
-                    else if (sscanf(cmd, "SET zoom=%d cf=%f", &_zoom, &cf) == 2) {
+                    else if (sscanf(cmd, "SET zoom=%d cf=%lf", &_zoom, &cf) == 2) {
                         _zoom = CLAMP(_zoom, WF_ZOOM_MIN, MAX_ZOOM);
-                        float halfSpan_Hz = (ui_srate / (1 << _zoom)) / 2;
+                        double halfSpan_Hz = ((double)ui_srate / (double)(1 << _zoom)) / 2.0;
                         cf *= kHz;
                         _start = (cf - halfSpan_Hz) / HZperStart;
                         // cprintf(conn, "WF: zoom=%d cf=%.3f start=%.3f halfSpan=%.3f\n", _zoom, cf/kHz, _start * HZperStart / kHz, halfSpan_Hz/kHz);
@@ -895,98 +985,112 @@ static void sample_wf(int rx_chan) {
     }
 
     float* window = WF_SHMEM->window_function[wf->window_func];
+    float cached_pwr[MAX_FFT_USED];
+    const bool allow_cache = (!wf->nb_enable[NB_CLICK] && !(wf->nb_enable[NB_BLANKER] && wf->nb_enable[NB_WF]));
+    const int cache_limit = wf->fft_used_limit ? wf->fft_used_limit : wf->fft_used;
+    bool got_frame = false;
 
-    {
-        int wf_chan = -1;
+    // Fast path #1: High zooms (z11..z14) covered by this user's own continuous audio-DDC IQ stream.
+    // Avoids contending for the 4 hardware FPGA waterfall channels and unlocks smooth z12..z14!
+    if (try_sample_wf_from_audio_iq(rx_chan)) {
+        got_frame = true;
+    }
 
-        if (kiwi.wf_share) {
-            pthread_cleanup_push(cleanup_wf, &wf_chan);
-            wf_chan = fpga_get_wf(rx_chan);
-            pthread_cleanup_pop(0);
+    // Fast path #2: Shared per-(zoom, offset, window, cic) spectrum cache across concurrent users.
+    if (!got_frame && allow_cache && wf_cache_lookup(wf, kiwi.spectral_inversion, cached_pwr, cache_limit)) {
+        compute_frame(rx_chan, cached_pwr);
+        got_frame = true;
+    }
 
-            if (!wf->overlapped_sampling) {
+    if (!got_frame) {
+        {
+            int wf_chan = -1;
+
+            if (kiwi.wf_share) {
+                pthread_cleanup_push(cleanup_wf, &wf_chan);
+                wf_chan = fpga_get_wf(rx_chan);
+                pthread_cleanup_pop(0);
+
+                if (!wf->overlapped_sampling) {
+                    fpga_wf_param(wf_chan, wf->decim, wf->i_offset);
+                    fpga_reset_wf(wf_chan, false);
+                }
+
+                fpga_read_wf(wf_chan, fft->sample_data, sizeof(iq_t) * WF_C_NSAMPS);
+                fpga_free_wf(wf_chan, rx_chan);
+            }
+            else if (wf->overlapped_sampling)
+            {
+                wf_chan = rx_chan;
+
+                int n = WF_C_NSAMPS * ((desired / 2.0) / (wf->samp_wait_us/1000.0)) ; // how many samples we should receive
+                for (int i = 0; i + n < WF_C_NSAMPS; i++)
+                    fft->sample_data[0 + i] = fft->sample_data[n + i];
+                fpga_read_wf(wf_chan, &fft->sample_data[WF_C_NSAMPS - n], sizeof(iq_t) * n);
+            }
+            else {
+                wf_chan = rx_chan;
+
                 fpga_wf_param(wf_chan, wf->decim, wf->i_offset);
                 fpga_reset_wf(wf_chan, false);
+
+                fpga_read_wf(wf_chan, fft->sample_data, sizeof(iq_t) * WF_C_NSAMPS);
             }
-
-            fpga_read_wf(wf_chan, fft->sample_data, sizeof(iq_t) * WF_C_NSAMPS);
-            fpga_free_wf(wf_chan, rx_chan);
         }
-        else if (wf->overlapped_sampling)
-        {
-            wf_chan = rx_chan;
 
-            int n = WF_C_NSAMPS * ((desired / 2.0) / (wf->samp_wait_us/1000.0)) ; // how many samples we should receive
-            for (int i = 0; i + n < WF_C_NSAMPS; i++)
-                fft->sample_data[0 + i] = fft->sample_data[n + i];
-            fpga_read_wf(wf_chan, &fft->sample_data[WF_C_NSAMPS - n], sizeof(iq_t) * n);
-        }
-        else {
-            wf_chan = rx_chan;
+        for (int i = 0; i < WF_C_NSAMPS; i++) {
+            s4_t ii, qq;
 
-            fpga_wf_param(wf_chan, wf->decim, wf->i_offset);
-            fpga_reset_wf(wf_chan, false);
+            ii = (s4_t)(s2_t)fft->sample_data[i].i;
+            qq = (s4_t)(s2_t)fft->sample_data[i].q;
 
-            fpga_read_wf(wf_chan, fft->sample_data, sizeof(iq_t) * WF_C_NSAMPS);
-        }
-    }
-
-    for (int i = 0; i < WF_C_NSAMPS; i++) {
-        s4_t ii, qq;
-
-        ii = (s4_t)(s2_t)fft->sample_data[i].i;
-        qq = (s4_t)(s2_t)fft->sample_data[i].q;
-
-        float fi = ((float)ii) * window[i];
-        float fq = ((float)qq) * window[i];
+            float fi = ((float)ii) * window[i];
+            float fq = ((float)qq) * window[i];
 
 #ifdef SHOW_MAX_MIN_IQ
-        print_max_min_stream_i(&IQi_state, P_MAX_MIN_DEMAND, "IQi", k, 2, ii, qq);
-        print_max_min_stream_f(&IQf_state, P_MAX_MIN_DEMAND, "IQf", k, 2, (double)fi, (double)fq);
+            print_max_min_stream_i(&IQi_state, P_MAX_MIN_DEMAND, "IQi", k, 2, ii, qq);
+            print_max_min_stream_f(&IQf_state, P_MAX_MIN_DEMAND, "IQf", k, 2, (double)fi, (double)fq);
 #endif
 
-        fft->hw_c_samps[i][I] = fi;
-        fft->hw_c_samps[i][Q] = fq;
-    }
+            fft->hw_c_samps[i][I] = fi;
+            fft->hw_c_samps[i][Q] = fq;
+        }
 
 #ifdef EV_MEAS_WF
-    static int wf_cnt;
-    evWFC(EC_EVENT, EV_WF, -1, "WF", evprintf("WF %d: loop done", wf_cnt));
-    wf_cnt++;
+        static int wf_cnt;
+        evWFC(EC_EVENT, EV_WF, -1, "WF", evprintf("WF %d: loop done", wf_cnt));
+        wf_cnt++;
 #endif
 
-    if (wf->nb_enable[NB_CLICK]) {
-        u4_t now = timer_sec();
-        if (now != wf->last_noise_pulse) {
-            wf->last_noise_pulse = now;
-            TYPEREAL pulse = wf->nb_param[NB_CLICK][NB_PULSE_GAIN] * 0.49;
-            for (int i = 0; i < wf->nb_param[NB_CLICK][NB_PULSE_SAMPLES]; i++) {
-                fft->hw_c_samps[i][I] = pulse;
-                fft->hw_c_samps[i][Q] = 0;
+        if (wf->nb_enable[NB_CLICK]) {
+            u4_t now = timer_sec();
+            if (now != wf->last_noise_pulse) {
+                wf->last_noise_pulse = now;
+                TYPEREAL pulse = wf->nb_param[NB_CLICK][NB_PULSE_GAIN] * 0.49;
+                for (int i = 0; i < wf->nb_param[NB_CLICK][NB_PULSE_SAMPLES]; i++) {
+                    fft->hw_c_samps[i][I] = pulse;
+                    fft->hw_c_samps[i][Q] = 0;
+                }
             }
         }
-    }
 
-    if (wf->nb_enable[NB_BLANKER] && wf->nb_enable[NB_WF]) {
-        if (wf->nb_param_change[NB_BLANKER]) {
-            // u4_t srate = round(conn->adc_clock_corrected) / (1 << (zoom+1));
-            u4_t srate = WF_C_NSAMPS;
-            // printf("NB WF sr=%d usec=%.0f th=%.0f\n", srate, wf->nb_param[NB_BLANKER][0], wf->nb_param[NB_BLANKER][1]);
-            m_NoiseProc_wf[rx_chan].SetupBlanker("WF", srate, wf->nb_param[NB_BLANKER]);
-            wf->nb_param_change[NB_BLANKER] = false;
-            wf->nb_setup = true;
+        if (wf->nb_enable[NB_BLANKER] && wf->nb_enable[NB_WF]) {
+            if (wf->nb_param_change[NB_BLANKER]) {
+                // u4_t srate = round(conn->adc_clock_corrected) / (1 << (zoom+1));
+                u4_t srate = WF_C_NSAMPS;
+                // printf("NB WF sr=%d usec=%.0f th=%.0f\n", srate, wf->nb_param[NB_BLANKER][0], wf->nb_param[NB_BLANKER][1]);
+                m_NoiseProc_wf[rx_chan].SetupBlanker("WF", srate, wf->nb_param[NB_BLANKER]);
+                wf->nb_param_change[NB_BLANKER] = false;
+                wf->nb_setup = true;
+            }
+
+            if (wf->nb_setup)
+                m_NoiseProc_wf[rx_chan].ProcessBlankerOneShot(WF_C_NSAMPS, (TYPECPX*)fft->hw_c_samps, (TYPECPX*)fft->hw_c_samps);
         }
 
-        if (wf->nb_setup)
-            m_NoiseProc_wf[rx_chan].ProcessBlankerOneShot(WF_C_NSAMPS, (TYPECPX*)fft->hw_c_samps, (TYPECPX*)fft->hw_c_samps);
+        // contents of WF DDC pipeline is uncertain when mix freq or decim just changed
+        compute_frame(rx_chan, NULL);
     }
-
-    // contents of WF DDC pipeline is uncertain when mix freq or decim just changed
-    // jksd
-    // if (wf->flush_wf_pipe) {
-    //	wf->flush_wf_pipe--;
-    //} else {
-    compute_frame(rx_chan);
 
 #ifndef WF_IPC_SAMPLE_WF
     if (wf->aper == AUTO && wf->done_autoscale > wf->sent_autoscale) {
@@ -1053,7 +1157,7 @@ static void aperture_auto(wf_inst_t* wf, u1_t* bp) {
 
     // FIXME: for audio FFT needs to be further limited to just passband
     int start = 0, stop = APER_PWR_LEN, len;
-    if (rx_chan >= wf_chans) start = 256, stop = 768; // audioFFT
+    if (rx_chan >= wf_chans) start = APER_PWR_LEN / 4, stop = (APER_PWR_LEN * 3) / 4; // audioFFT
 
     if (wf->avg_clear) {
         for (i = start; i < stop; i++)
@@ -1150,84 +1254,191 @@ static void aperture_auto(wf_inst_t* wf, u1_t* bp) {
     wf->noise = min_dBm;
 }
 
-static void compute_frame(int rx_chan) {
+static bool try_sample_wf_from_audio_iq(int rx_chan) {
+    wf_inst_t* wf = &WF_SHMEM->wf_inst[rx_chan];
+    if (wf->zoom < 11) return false;
+    if (wf->nb_enable[NB_CLICK] || (wf->nb_enable[NB_BLANKER] && wf->nb_enable[NB_WF])) return false;
+
+    snd_t* s = wf->snd;
+    if (!s || s->freq < 0.0) return false;
+    if (!rx_channels[rx_chan].data_enabled) return false;
+    if (nrx_samps <= 0 || nrx_samps > FASTFIR_OUTBUF_SIZE) return false;
+
+    const double frate = ext_update_get_sample_rateHz(rx_chan);
+    if (frate < 1000.0) return false;
+
+    const double hz_per_start = (double)ui_srate / (double)(WF_WIDTH << MAX_ZOOM);
+    const double wf_f_lo_hz = (double)wf->start * hz_per_start;
+    const double wf_span_hz = (double)ui_srate / (double)(1 << wf->zoom);
+    const double wf_f_hi_hz = wf_f_lo_hz + wf_span_hz;
+    const double snd_cf_hz = s->freq * kHz;
+    const double half_usable = 0.44 * frate;
+
+    if (wf_f_lo_hz < (snd_cf_hz - half_usable) || wf_f_hi_hz > (snd_cf_hz + half_usable)) {
+        return false;
+    }
+
+    // Read the most recent WF_AUD_NFFT complex samples from rx_dpump[rx_chan].in_samps
+    rx_dpump_t* rx = &rx_dpump[rx_chan];
+    const int blocks_needed = (WF_AUD_NFFT + nrx_samps - 1) / nrx_samps;
+    if (blocks_needed <= 0 || blocks_needed >= (N_DPBUF / 2)) return false;
+
+    const u4_t wr_snap = rx->wr_pos.load(std::memory_order_acquire);
+    fft_t* fft = &WF_SHMEM->fft_inst[rx_chan];
+    const float* win = WF_SHMEM->aud_window;
+
+    const int total_avail = blocks_needed * nrx_samps;
+    int skip = total_avail - WF_AUD_NFFT;
+    int dst_idx = 0;
+
+    for (int b = blocks_needed; b > 0 && dst_idx < WF_AUD_NFFT; b--) {
+        const u4_t blk = (wr_snap - (u4_t)b) & (N_DPBUF - 1);
+        const TYPECPX* src = rx->in_samps[blk];
+        int s_idx = skip;
+        skip = 0;
+        for (; s_idx < nrx_samps && dst_idx < WF_AUD_NFFT; s_idx++, dst_idx++) {
+            const float w = win[dst_idx];
+            fft->hw_c_samps[dst_idx][I] = (float)src[s_idx].re * w;
+            fft->hw_c_samps[dst_idx][Q] = (float)src[s_idx].im * w;
+        }
+    }
+
+    // Verify writer did not lap our snapshot while copying
+    const u4_t wr_after = rx->wr_pos.load(std::memory_order_acquire);
+    if (((wr_after - wr_snap) & (N_DPBUF - 1)) >= (u4_t)(N_DPBUF / 2)) {
+        return false;
+    }
+
+    fftwf_execute_dft(WF_SHMEM->aud_wf_plan, fft->hw_c_samps, fft->hw_fft);
+
+    // Precompute power per FFT bin
+    float aud_pwr[WF_AUD_NFFT];
+    for (int k = 0; k < WF_AUD_NFFT; k++) {
+        const float re = fft->hw_fft[k][I];
+        const float im = fft->hw_fft[k][Q];
+        aud_pwr[k] = re * re + im * im;
+    }
+
+    // Match CuteSDR S-meter full-scale calibration (Blackman-Harris coherent gain = 0.35875)
+    const float aud_max = (float)((1 << (CUTESDR_SCALE - 2)) - 1) * (float)WF_AUD_NFFT * 0.35875f;
+    const float aud_scale = 1.0f / (aud_max * aud_max);
+    const float aud_offset = (float)(S_meter_cal - waterfall_cal);
+
+    wf_pkt_t* out = &wf->out;
+    bool use_compression = (wf->compression && wf->zoom != 0);
+    u1_t* buf_p = use_compression ? out->un.buf2 : out->un.buf;
+    u1_t* bp = buf_p;
+
+    const double bin_per_hz = (double)WF_AUD_NFFT / frate;
+    const double step_hz = wf_span_hz / (double)WF_WIDTH;
+    const bool inv = kiwi.spectral_inversion;
+
+    for (int i = 0; i < WF_WIDTH; i++) {
+        float dB;
+        if (wf->fft_scale[i] == 0.0f) {
+            dB = -200.0f;
+        } else {
+            const double f_pix = wf_f_lo_hz + ((double)i + 0.5) * step_hz;
+            double rel_hz = f_pix - snd_cf_hz;
+            if (inv) rel_hz = -rel_hz;
+            const double fbin = rel_hz * bin_per_hz;
+            const int b0 = (int)floor(fbin);
+            const float frac = (float)(fbin - (double)b0);
+            const int k0 = b0 & (WF_AUD_NFFT - 1);
+            const int k1 = (b0 + 1) & (WF_AUD_NFFT - 1);
+            const float p = aud_pwr[k0] + frac * (aud_pwr[k1] - aud_pwr[k0]);
+            dB = 10.0f * log10f_fast(p * aud_scale + 1e-30f) + aud_offset;
+        }
+        if (dB > 0.0f) dB = 0.0f;
+        if (dB < -200.0f) dB = -200.0f;
+        dB -= 1.0f;
+        *bp++ = (u1_t)(int)dB;
+    }
+
+    if (wf->flush_wf_pipe) {
+        out->x_bin_server = (wf->prev_start == -1) ? wf->start : wf->prev_start;
+        out->flags_x_zoom_server = (wf->prev_zoom == -1) ? wf->zoom : wf->prev_zoom;
+        wf->flush_wf_pipe--;
+        if (wf->flush_wf_pipe == 0) {
+            wf->prev_start = wf->start;
+            wf->prev_zoom = wf->zoom;
+        }
+    } else {
+        out->x_bin_server = wf->start;
+        out->flags_x_zoom_server = wf->zoom;
+    }
+
+    if (wf->aper == AUTO)
+        aperture_auto(wf, buf_p);
+
+    ima_adpcm_state_t adpcm_wf;
+    if (use_compression) {
+        memset(out->un.adpcm_pad, out->un.buf2[0], sizeof(out->un.adpcm_pad));
+        memset(&adpcm_wf, 0, sizeof(ima_adpcm_state_t));
+        encode_ima_adpcm_u8_e8(out->un.buf, out->un.buf, ADPCM_PAD + WF_WIDTH, &adpcm_wf);
+        wf->out_bytes = (ADPCM_PAD + WF_WIDTH) * (int)sizeof(u1_t) / 2;
+        out->flags_x_zoom_server |= WF_FLAGS_COMPRESSION;
+    } else {
+        wf->out_bytes = WF_WIDTH * (int)sizeof(u1_t);
+    }
+
+    out->seq = wf->snd_seq;
+    return true;
+}
+
+static void compute_frame(int rx_chan, const float* cached_pwr) {
     wf_inst_t* wf = &WF_SHMEM->wf_inst[rx_chan];
     int i;
     wf_pkt_t* out = &wf->out;
-    float pwr[MAX_FFT_USED];
+    float pwr_local[MAX_FFT_USED];
+    const float* pwr = cached_pwr ? cached_pwr : pwr_local;
     fft_t* fft = &WF_SHMEM->fft_inst[rx_chan];
 
     // don't use compression for zoom level zero because of bad interaction
     // of narrow strong carriers with compression algorithm
     bool use_compression = (wf->compression && wf->zoom != 0);
 
-    // TaskStat2(TSTAT_INCR|TSTAT_ZERO, 0, "frm");
-
-    // NextTask("FFT1");
-    evWF(EC_EVENT, EV_WF, -1, "WF", "compute_frame: FFT start");
-    fftwf_execute_dft(WF_SHMEM->hw_dft_plan, fft->hw_c_samps, fft->hw_fft);
-    evWF(EC_EVENT, EV_WF, -1, "WF", "compute_frame: FFT done");
-    // NextTask("FFT2");
-
     u1_t* buf_p = use_compression ? out->un.buf2 : out->un.buf;
     u1_t* bp = buf_p;
 
     if (!wf->fft_used_limit) wf->fft_used_limit = wf->fft_used;
 
-    // zero-out the DC component in lowest bins (around -90 dBFS)
-    // otherwise when scrolling wf it will move but then not continue at the new location
-    // Blackman-Harris window DC component is a little wider for z=0
-    int bin_dc_offset = (wf->zoom == 0 && wf->window_func == WINF_WF_BLACKMAN_HARRIS) ? 4 : 2;
-    for (i = 0; i < bin_dc_offset; i++) pwr[i] = 0;
+    if (!cached_pwr) {
+        evWF(EC_EVENT, EV_WF, -1, "WF", "compute_frame: FFT start");
+        fftwf_execute_dft(WF_SHMEM->hw_dft_plan, fft->hw_c_samps, fft->hw_fft);
+        evWF(EC_EVENT, EV_WF, -1, "WF", "compute_frame: FFT done");
 
-#ifdef SHOW_MAX_MIN_PWR
-    static void* FFT_state;
-    static void* pwr_state;
-    static void* dB_state;
-    static void* buf_state;
-    if (wf->new_map2) {
-        if (FFT_state != NULL) kiwi_ifree(FFT_state, "wf minmax");
-        FFT_state = NULL;
-        if (pwr_state != NULL) kiwi_ifree(pwr_state, "wf minmax");
-        pwr_state = NULL;
-        if (dB_state != NULL) kiwi_ifree(dB_state, "wf minmax");
-        dB_state = NULL;
-        if (buf_state != NULL) kiwi_ifree(buf_state, "wf minmax");
-        buf_state = NULL;
-        wf->new_map2 = false;
-    }
-#endif
+        // zero-out the DC component in lowest bins (around -90 dBFS)
+        // otherwise when scrolling wf it will move but then not continue at the new location
+        // Blackman-Harris window DC component is a little wider for z=0
+        int bin_dc_offset = (wf->zoom == 0 && wf->window_func == WINF_WF_BLACKMAN_HARRIS) ? 4 : 2;
+        for (i = 0; i < bin_dc_offset; i++) pwr_local[i] = 0;
 
-    if (wf->zoom <= 1) { // don't apply compensation when CIC not in use
-        for (i = bin_dc_offset; i < wf->fft_used_limit; i++) {
-            float re = fft->hw_fft[i][I], im = fft->hw_fft[i][Q];
-            pwr[i] = re * re + im * im;
-
-#ifdef SHOW_MAX_MIN_PWR
-            // print_max_min_stream_f(&FFT_state, P_MAX_MIN_DEMAND, "FFT", i, 2, (double) re, (double) im);
-            // print_max_min_stream_f(&pwr_state, P_MAX_MIN_DEMAND, "pwr", i, 1, (double) pwr[i]);
-#endif
+        if (wf->zoom <= 1) { // don't apply compensation when CIC not in use
+            for (i = bin_dc_offset; i < wf->fft_used_limit; i++) {
+                float re = fft->hw_fft[i][I], im = fft->hw_fft[i][Q];
+                pwr_local[i] = re * re + im * im;
+            }
         }
-    }
-    else {
-        bool no_cic_comp = (wf->overlapped_sampling || !wf->cic_comp);
-        for (i = bin_dc_offset; i < wf->fft_used_limit; i++) {
-            float re, im;
-            if (no_cic_comp) {
-                re = fft->hw_fft[i][I];
-                im = fft->hw_fft[i][Q];
+        else {
+            bool no_cic_comp = (wf->overlapped_sampling || !wf->cic_comp);
+            for (i = bin_dc_offset; i < wf->fft_used_limit; i++) {
+                float re, im;
+                if (no_cic_comp) {
+                    re = fft->hw_fft[i][I];
+                    im = fft->hw_fft[i][Q];
+                }
+                else {
+                    float comp = WF_SHMEM->CIC_comp[i];
+                    re = ((float)fft->hw_fft[i][I]) * comp;
+                    im = ((float)fft->hw_fft[i][Q]) * comp;
+                }
+                pwr_local[i] = re * re + im * im;
             }
-            else {
-                float comp = WF_SHMEM->CIC_comp[i];
-                re = ((float)fft->hw_fft[i][I]) * comp;
-                im = ((float)fft->hw_fft[i][Q]) * comp;
-            }
-            pwr[i] = re * re + im * im;
+        }
 
-#ifdef SHOW_MAX_MIN_PWR
-            // print_max_min_stream_f(&FFT_state, P_MAX_MIN_DEMAND, "FFT", i, 2, (double) re, (double) im);
-            // print_max_min_stream_f(&pwr_state, P_MAX_MIN_DEMAND, "pwr", i, 1, (double) pwr[i]);
-#endif
+        if (!wf->nb_enable[NB_CLICK] && !(wf->nb_enable[NB_BLANKER] && wf->nb_enable[NB_WF])) {
+            wf_cache_store(wf, kiwi.spectral_inversion, pwr_local, wf->fft_used_limit);
         }
     }
 
@@ -1399,7 +1610,7 @@ static void compute_frame(int rx_chan) {
                 p = pwr_out[i];
             }
 
-            dB = 10.0 * log10f(p * scale + 1e-30F) + wf->fft_offset;
+            dB = 10.0f * log10f_fast(p * scale + 1e-30F) + wf->fft_offset;
 
 #if LTRIG
             if (dbg_bin == LTRIG)
@@ -1478,13 +1689,16 @@ static void compute_frame(int rx_chan) {
         }
 
         for (i = 0; i < wf->plot_width_clamped; i++) {
-            p = wf->wf2fft_map[i];
+            p = pwr[wf->wf2fft_map[i]];
 
-            dB = 10.0 * log10f(p * wf->fft_scale[i] + 1e-30F) + wf->fft_offset;
+            dB = 10.0f * log10f_fast(p * wf->fft_scale[i] + 1e-30F) + wf->fft_offset;
             if (dB > 0) dB = 0;
             if (dB < -200.0) dB = -200.0;
             dB--;
             *bp++ = (u1_t)(int)dB;
+        }
+        for (; i < WF_WIDTH; i++) {
+            *bp++ = (u1_t)(int)(-201);
         }
     }
 

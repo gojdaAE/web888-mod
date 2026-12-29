@@ -23,6 +23,7 @@ Boston, MA  02110-1301, USA.
 #include "kiwi.h"
 #include "rx.h"
 #include "rx_util.h"
+#include "snr_logger.h"
 #include "clk.h"
 #include "mem.h"
 #include "misc.h"
@@ -83,6 +84,7 @@ rx_stream_t rx_streams[] = {
     { AJAX_STATUS, "status" },
     { AJAX_USERS, "users" },
     { AJAX_SNR, "snr" },
+    { AJAX_SNR_LOG, "snr_log" },
     { AJAX_ADC, "adc" },
     { AJAX_S_METER, "s-meter" },
     { 0 }
@@ -144,6 +146,7 @@ void rx_server_init() {
     debug_init();
     c2s_sound_init();
     c2s_waterfall_init();
+    snr_logger_init();
 
 #if 0
 	    sig_arm(SIG_BACKTRACE, debug_exit_backtrace_handler);

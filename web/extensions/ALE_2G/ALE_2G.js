@@ -261,7 +261,7 @@ function ale_2g_controls_setup()
    var data_html =
       time_display_html('ale_2g') +
 
-      w3_div('id-ale_2g-data|left:150px; width:1044px; height:'+ px(ale.dataH) +'; overflow:hidden; position:relative; background-color:mediumBlue;',
+      w3_div('id-ale_2g-data|left:150px; width:1044px; height:'+ px(ale.dataH) +'; overflow:hidden; position:relative; background-color:var(--ui-bg-raised, #11161d);',
 			w3_div('id-ale_2g-console-msg w3-text-output w3-scroll-down w3-small w3-text-black|left: 10px; width:1024px; position:absolute; overflow-x:hidden;',
 			   '<pre><code id="id-ale_2g-console-msgs"></code></pre>'
 			)
@@ -846,7 +846,7 @@ function ale_2g_tune_ack(f_kHz, go_back_override)
    if (ale.isActive && go_back_override != true) return;
    ale.freq = f_kHz;
    //ext_tune(f_kHz, 'usb', ext_zoom.CUR, undefined, undefined, undefined, {no_set_freq:1});
-   ext_tune(f_kHz, ale.lsb? 'lsb':'usb', ext_zoom.CUR);
+   ext_tune_rf(f_kHz, ale.lsb? 'lsb':'usb', ext_zoom.CUR);
 }
 
 function ale_2g_set_scan(val)
@@ -1073,7 +1073,7 @@ function ale_2g_f_limit_cb(path, idx, first)
 function ale_2g_f_limit_custom_cb(path, val)
 {
    var f_limit_kHz = val.toString().parseFloatWithUnits('kM', 1e-3);
-	f_limit_kHz = w3_clamp(f_limit_kHz, 1, 32000, 1);
+	f_limit_kHz = w3_clamp(f_limit_kHz, 1, 2000000, 1);
    console.log('ale_2g_f_limit_custom_cb path='+ path +' val='+ val +' f_limit_kHz='+ f_limit_kHz);
 	w3_set_value(path, f_limit_kHz);
 	ale.f_limit = f_limit_kHz * ale.f_sign;

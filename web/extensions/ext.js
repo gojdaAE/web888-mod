@@ -166,8 +166,10 @@ function ext_fit_controls_width_height()
 
    var frame_w = panel.offsetWidth - content.clientWidth;
    var frame_h = panel.offsetHeight - content.clientHeight;
-   var fitted_w = Math.max(panel.uiWidth, Math.ceil(content.scrollWidth + frame_w));
-   var fitted_h = Math.max(panel.uiHeight, Math.ceil(content.scrollHeight + frame_h));
+   var max_w = Math.max(320, (window.innerWidth || 1280) - 24);
+   var max_h = Math.max(180, (window.innerHeight || 720) - 160);
+   var fitted_w = Math.min(max_w, Math.max(panel.uiWidth, Math.ceil(content.scrollWidth + frame_w + 10)));
+   var fitted_h = Math.min(max_h, Math.max(panel.uiHeight, Math.ceil(content.scrollHeight + frame_h + 14)));
    if (fitted_w != panel.uiWidth || fitted_h != panel.uiHeight)
       panel_set_width_height('ext-controls', fitted_w, fitted_h);
 }
@@ -251,8 +253,13 @@ function ext_set_cfg_param(path, val, save)
 
 function ext_get_freq_range()
 {
-   var offset = kiwi.freq_offset_kHz;
-   return { lo_kHz: cfg.sdr_hu_lo_kHz + offset, hi_kHz: cfg.sdr_hu_hi_kHz + offset, offset_kHz: offset };
+   var offset = kiwi.freq_offset_kHz || 0;
+   var lo = cfg.sdr_hu_lo_kHz;
+   var hi = cfg.sdr_hu_hi_kHz;
+   if (offset > 0 && lo >= offset) {
+      return { lo_kHz: lo, hi_kHz: hi, offset_kHz: offset };
+   }
+   return { lo_kHz: lo + offset, hi_kHz: hi + offset, offset_kHz: offset };
 }
 
 var ext_zoom = {
@@ -270,13 +277,27 @@ var ext_zoom = {
 
 var extint_ext_is_tuning = false;
 
+function ext_tune_rf(freq_rf_kHz, mode, zoom, zlevel, low_cut, high_cut, opt) {
+   var f = freq_rf_kHz;
+   if (isArg(f) && f !== null && kiwi.freq_offset_kHz > 0) {
+      f -= kiwi.freq_offset_kHz;
+   }
+   ext_tune(f, mode, zoom, zlevel, low_cut, high_cut, opt);
+}
+
 // mode, zoom and passband are optional
 function ext_tune(freq_dial_kHz, mode, zoom, zlevel, low_cut, high_cut, opt) {
    var pb_specified = (low_cut != undefined && high_cut != undefined);
 	//console.log('ext_tune: '+ freq_dial_kHz +', '+ mode +', '+ zoom +', '+ zlevel);
 	
 	extint_ext_is_tuning = true;
-	   freq_dial_kHz = freq_dial_kHz || (freq_displayed_Hz / 1000);
+      if (isArg(freq_dial_kHz) && freq_dial_kHz !== null && kiwi.freq_offset_kHz > 0) {
+         var span_kHz = (typeof rx_bw_max !== 'undefined' && rx_bw_max > 0) ? (rx_bw_max / 1000) : ((typeof bandwidth !== 'undefined' && bandwidth > 0) ? (bandwidth / 1000) : 61440);
+         if (freq_dial_kHz > span_kHz && freq_dial_kHz >= kiwi.freq_offset_kHz && freq_dial_kHz <= kiwi.freq_offset_kHz + span_kHz) {
+            freq_dial_kHz -= kiwi.freq_offset_kHz;
+         }
+      }
+	   freq_dial_kHz = (isArg(freq_dial_kHz) && freq_dial_kHz !== null)? freq_dial_kHz : (freq_displayed_Hz / 1000);
       freqmode_set_dsp_kHz(freq_dial_kHz, mode, opt);
       if (pb_specified) ext_set_passband(low_cut, high_cut);
       

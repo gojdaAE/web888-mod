@@ -241,7 +241,7 @@ void c2s_sound(void* param) {
     s->agc = 1;
     s->thresh = -90;
     s->decay = 50;
-    s->compression = 1;
+    s->compression = 0; // Audio compression removed: always clean 16-bit PCM
     s->nb_algo = NB_OFF;
     s->nr_algo = NR_OFF_;
     s->nr_param[NR_DENOISE][0] = SUPER_NR_DEFAULT_LEVEL;
@@ -254,7 +254,7 @@ void c2s_sound(void* param) {
 
     double frate = ext_update_get_sample_rateHz(rx_chan); // FIXME: do this in loop to get incremental changes
 // printf("### frate %f snd_rate %d\n", frate, snd_rate);
-#define ATTACK_TIMECONST .01 // attack time in seconds
+#define ATTACK_TIMECONST .004 // snappy S-meter response (4 ms)
     float sMeterAlpha = 1.0 - expf(-1.0 / ((float)frate * ATTACK_TIMECONST));
     float sMeterAvg_dB = 0, sMeter_dBm;
 

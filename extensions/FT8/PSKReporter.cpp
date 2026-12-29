@@ -318,7 +318,7 @@ int PSKReporter_spot(int rx_chan, const char *call, u4_t passband_freq, s1_t snr
     if (pr->task_created) {
         lock_holder holder(pr_lock);
         conn_t *conn = rx_channels[rx_chan].conn;
-        u4_t freq = conn->freqHz + ft8_conf.freq_offset_Hz + passband_freq;
+        u4_t freq = (u4_t) llround((double)conn->freqHz + freq_offset_kHz * 1e3 + (double)passband_freq);
         time_t time = (time_t) slot_time;
         char buf[CTIME_R_BUFSIZE];
         rcfprintf(rx_chan, printf_type, "%s DECODE: %.3f %s %s %+d %dkm %s\n", mode, (double) freq / 1e3, call, grid, snr, km, var_ctime_r(&time, buf));

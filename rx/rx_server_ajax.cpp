@@ -38,6 +38,7 @@ Boston, MA  02110-1301, USA.
 #include "rx_server_ajax.h"
 #include "data_pump.h"
 #include "rx_util.h"
+#include "snr_logger.h"
 #include "security.h"
 
 #include <string.h>
@@ -499,6 +500,13 @@ char* rx_server_ajax(struct mg_connection* mc, char* ip_forwarded) {
         sb = kstr_cat(sb, "]\n");
         printf("/snr REQUESTED from %s\n", ip_forwarded);
         return sb; // NB: return here because sb is already a kstr_t (don't want to do kstr_wrap() below)
+        break;
+    }
+
+    case AJAX_SNR_LOG: {
+        bool want_csv = (mc->query_string != NULL && strstr(mc->query_string, "csv") != NULL);
+        sb = want_csv ? snr_logger_alloc_csv() : snr_logger_alloc_json();
+        if (!sb) sb = strdup(want_csv ? "timestamp_utc,epoch_sec,snr_db,sig_db,noise_db\n" : "{\"points\":[]}");
         break;
     }
 

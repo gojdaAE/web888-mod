@@ -735,7 +735,13 @@ function(download_if_needed url local_file)
 
     # Fetch the remote file's modification time
     file(DOWNLOAD "${url}" "${local_file}.tmp" STATUS status)
-    if(NOT status EQUAL 0)
+    list(GET status 0 status_code)
+    if(NOT status_code EQUAL 0)
+        file(REMOVE "${local_file}.tmp")
+        if(EXISTS "${local_file}")
+            message(WARNING "Failed to download ${url} (${status}); using existing ${local_file}")
+            return()
+        endif()
         message(FATAL_ERROR "Failed to download file: ${status}")
     endif()
 

@@ -51,11 +51,12 @@ Boston, MA  02110-1301, USA.
 #define WF_USING_HALF_CIC 2 // only use half of the remaining FFT after a CIC
 #define WF_BETTER_LOOKING 2 // increase in FFT size for better looking display
 
-#define WF_OUTPUT   1024                                                                    // conceptually same as WF_WIDTH although not required
-#define WF_C_NFFT   (WF_OUTPUT * WF_USING_HALF_FFT * WF_USING_HALF_CIC * WF_BETTER_LOOKING) // worst case FFT size needed
+#define WF_OUTPUT   2048 // 2x waterfall resolution (uses all 2048 useful FPGA FFT bins on z1+)
+#define WF_C_NFFT   8192 // Zynq-7010 FPGA hardware sample buffer limit
 #define WF_C_NSAMPS WF_C_NFFT
 
-#define WF_WIDTH 1024 // width of waterfall display
+#define WF_WIDTH    2048 // width of waterfall display
+#define WF_AUD_NFFT 2048 // audio-IQ FFT size for zero-FPGA high zooms (z11..z14)
 
 struct iq_t {
     s2_t i, q;
@@ -173,6 +174,8 @@ struct wf_shmem_t {
     wf_inst_t wf_inst[MAX_RX_CHANS]; // NB: MAX_RX_CHANS even though there may be fewer MAX_WF_CHANS
     fft_t fft_inst[MAX_WF_CHANS];    // NB: MAX_WF_CHANS not MAX_RX_CHANS
     fftwf_plan hw_dft_plan;
+    fftwf_plan aud_wf_plan;
+    float aud_window[WF_AUD_NFFT];
     float window_function[N_WF_WINF][WF_C_NSAMPS * 2];
     float CIC_comp[WF_C_NSAMPS];
     bool empty;
